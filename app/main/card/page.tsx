@@ -1,121 +1,195 @@
 "use client";
 
 import { createNote } from "@/app/lib/anki";
-import { ExtendedFormData } from "@/app/lib/form";
+import { debounce } from "@/app/lib/debounce";
+import { errorMessage } from "@/app/lib/errors";
+import { suggestKana } from "@/app/lib/kana";
 import { Share } from "@/app/share";
-import type { TranslationResult } from "google-translate-api-browser/dest/types/TranslationResult";
 import { ChevronLeft } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
-import { debounce } from "radash";
-import React, { useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
-export default function Card() {
-  const frontInput = useRef<HTMLKhkTextfieldElement>();
-  const backInput = useRef<HTMLKhkTextfieldElement>();
+type Field = React.MutableRefObject<HTMLKhkTextfieldElement | null>;
+type Message = { kind: "error" | "info"; text: string };
 
-  const oldFront = useRef<string>("");
-  const oldBack = useRef<string>("");
-  const currentTranslation = useRef<TranslationResult>();
+function valueOf(field: Field): string {
+  return field.current?.value?.trim() ?? "";
+}
 
-  const [isButtonDisabled, setButtonDisabledState] = useState<
-    boolean | undefined
-  >(true);
+export default function CardPage() {
+  const japaneseInput: Field = useRef(null);
+  const englishInput: Field = useRef(null);
+  const kanaInput: Field = useRef(null);
 
-  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  // Which fields hold a translation the user has not touched since.
+  const filled = useRef({ japanese: false, english: false });
+  // The user typed the reading of the current word: keep it.
+  const kanaEdited = useRef(false);
+  // Last texts sent to Google, so the same text is not translated twice.
+  const translated = useRef({ japanese: "", english: "" });
 
-    const form = event.target as HTMLFormElement;
-    const formData = new ExtendedFormData(form);
-    const front = formData.get("front");
-    const back = formData.get("back");
-    const sample = formData.get("sample");
+  const [canSave, setCanSave] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<Message>();
 
-    if (!front || !back) {
-      return;
+  // Created once, so the debounce delay survives re-renders.
+  const translators = useMemo(() => {
+    function updateCanSave(): void {
+      setCanSave(Boolean(valueOf(japaneseInput) && valueOf(englishInput)));
     }
 
-    const noteId = await createNote(front.toString(), back.toString(), {
-      sample: sample?.toString(),
-      translation: currentTranslation.current,
-    });
-
-    if (!noteId) {
-      return;
+    function fillKana(japanese: string, romaji?: string): void {
+      if (kanaInput.current && !kanaEdited.current) {
+        kanaInput.current.value = suggestKana(japanese, romaji);
+      }
     }
 
-    // Clear fields to allow for new input
-    form.reset();
+    function showError(error: unknown): void {
+      setMessage({
+        kind: "error",
+        text: `Translation failed: ${errorMessage(error)} Type again to retry, or fill in the fields yourself.`,
+      });
+    }
+
+    async function fromJapanese(): Promise<void> {
+      const japanese = valueOf(japaneseInput);
+      if (!japanese || japanese === translated.current.japanese) return;
+      translated.current.japanese = japanese;
+
+      try {
+        const result = await Share.services.translate.translate(
+          japanese,
+          "ja",
+          "en"
+        );
+        // Drop the answer if the text changed while waiting.
+        if (valueOf(japaneseInput) !== japanese) return;
+        fillKana(japanese, result.japaneseRomaji);
+        if (
+          englishInput.current &&
+          (!valueOf(englishInput) || filled.current.english)
+        ) {
+          englishInput.current.value = result.text;
+          filled.current.english = true;
+          translated.current.english = result.text;
+        }
+        updateCanSave();
+      } catch (error) {
+        translated.current.japanese = "";
+        showError(error);
+      }
+    }
+
+    async function fromEnglish(): Promise<void> {
+      const english = valueOf(englishInput);
+      if (!english || english === translated.current.english) return;
+      translated.current.english = english;
+      // Keep a Japanese text the user typed.
+      if (valueOf(japaneseInput) && !filled.current.japanese) return;
+
+      try {
+        const result = await Share.services.translate.translate(
+          english,
+          "en",
+          "ja"
+        );
+        if (valueOf(englishInput) !== english) return;
+        if (valueOf(japaneseInput) && !filled.current.japanese) return;
+        if (japaneseInput.current) {
+          japaneseInput.current.value = result.text;
+          filled.current.japanese = true;
+          translated.current.japanese = result.text;
+        }
+        fillKana(result.text, result.japaneseRomaji);
+        updateCanSave();
+      } catch (error) {
+        translated.current.english = "";
+        showError(error);
+      }
+    }
+
+    return {
+      updateCanSave,
+      japanese: debounce(800, () => void fromJapanese()),
+      english: debounce(800, () => void fromEnglish()),
+    };
+  }, []);
+
+  useEffect(
+    () => () => {
+      translators.japanese.cancel();
+      translators.english.cancel();
+    },
+    [translators]
+  );
+
+  function handleJapaneseInput(): void {
+    filled.current.japanese = false;
+    // The reading belongs to the old word: clear it until the new one comes.
+    kanaEdited.current = false;
+    if (kanaInput.current) kanaInput.current.value = "";
+    translators.japanese();
   }
 
-  async function handleTranslateSide(
-    input: HTMLInputElement,
-    side: "front" | "back"
+  function handleEnglishInput(): void {
+    filled.current.english = false;
+    translators.english();
+  }
+
+  function handleKanaInput(): void {
+    // An empty field goes back to the suggested reading.
+    kanaEdited.current = valueOf(kanaInput) !== "";
+  }
+
+  async function handleSubmit(
+    event: React.FormEvent<HTMLFormElement>
   ): Promise<void> {
-    // If the input is empty, return
-    if (!input.value) return;
-    // If the input is the same as the previous one, return
-    if (
-      input.value.trim() ===
-      (side === "front" ? oldFront.current : oldBack.current)
-    )
-      return;
-    if (side === "front") oldFront.current = input.value.trim();
-    else oldBack.current = input.value.trim();
-    // If the other side is not empty, return
-    if (backInput.current?.value?.trim() && side === "front") return;
-    if (frontInput.current?.value?.trim() && side === "back") return;
+    event.preventDefault();
+    const form = event.target as HTMLFormElement;
+    const kanji = valueOf(japaneseInput);
+    const translation = valueOf(englishInput);
+    if (!kanji || !translation || saving) return;
 
-    const response = await Share.services.translate.translate(
-      input.value,
-      side === "back"
-    );
-    if (!response?.text) return;
-    currentTranslation.current = response;
+    setSaving(true);
+    setMessage(undefined);
+    try {
+      let kana = valueOf(kanaInput);
+      if (!kana && !kanaEdited.current) {
+        // The reading was not there yet (still typing, or Google failed).
+        translators.japanese.cancel();
+        kana = suggestKana(
+          kanji,
+          (
+            await Share.services.translate
+              .translate(kanji, "ja", "en")
+              .catch(() => undefined)
+          )?.japaneseRomaji
+        );
+      }
 
-    if (backInput.current && side === "front")
-      backInput.current.value = response.text.trim();
-    if (frontInput.current && side === "back")
-      frontInput.current.value = response.text.trim();
-    handleFormInput();
-  }
+      await createNote({ kanji, translation, kana });
 
-  const handleFrontInputDebounced = debounce(
-    { delay: 1000 },
-    async (input: HTMLInputElement) => {
-      await handleTranslateSide(input, "front");
+      // Clear the form for the next word.
+      translators.japanese.cancel();
+      translators.english.cancel();
+      form.reset();
+      filled.current = { japanese: false, english: false };
+      translated.current = { japanese: "", english: "" };
+      kanaEdited.current = false;
+      setCanSave(false);
+      setMessage({ kind: "info", text: `Added ${kanji} to Anki.` });
+    } catch (error) {
+      setMessage({ kind: "error", text: errorMessage(error) });
+    } finally {
+      setSaving(false);
     }
-  );
-
-  const handleBackInputDebounced = debounce(
-    { delay: 1000 },
-    async (input: HTMLInputElement) => {
-      await handleTranslateSide(input, "back");
-    }
-  );
-
-  function handleFrontInput(event: InputEvent): void {
-    const input = event.target as HTMLInputElement;
-    handleFrontInputDebounced(input);
-  }
-
-  function handleBackInput(event: InputEvent): void {
-    const input = event.target as HTMLInputElement;
-    handleBackInputDebounced(input);
-  }
-
-  function handleFormInput(): void {
-    setButtonDisabledState(
-      !frontInput.current?.value?.trim() || !backInput.current?.value?.trim()
-        ? true
-        : undefined
-    );
   }
 
   return (
     <div className="m-4">
       <div className="h-12 w-12">
-        <Link href="/main/learn">
+        <Link href="/main/learn" aria-label="Back">
           <khk-button
             variant="quiet"
             shape="circular"
@@ -136,41 +210,62 @@ export default function Card() {
           priority
         />
 
+        {/* No `required` on the fields: SAVE stays disabled until both are
+            filled, and kohaku 0.0.26 throws in setValidity on form.reset(). */}
         <form
           className="flex flex-col gap-3 w-full"
           onSubmit={handleSubmit}
-          onInput={handleFormInput}
+          onInput={translators.updateCanSave}
         >
           <khk-textfield
-            ref={(input) => (frontInput.current = input)}
-            required
+            ref={(input?: HTMLKhkTextfieldElement | null) => {
+              japaneseInput.current = input ?? null;
+            }}
             name="front"
             lang="ja"
             placeholder="Japanese"
             label="Japanese"
-            onInput={handleFrontInput}
+            onInput={handleJapaneseInput}
           />
           <khk-textfield
-            required
-            ref={(input) => (backInput.current = input)}
+            ref={(input?: HTMLKhkTextfieldElement | null) => {
+              kanaInput.current = input ?? null;
+            }}
+            name="kana"
+            lang="ja"
+            placeholder="Reading (kana)"
+            label="Reading"
+            description="Suggested from Google's romanisation: check it."
+            onInput={handleKanaInput}
+          />
+          <khk-textfield
+            ref={(input?: HTMLKhkTextfieldElement | null) => {
+              englishInput.current = input ?? null;
+            }}
             name="back"
             lang="en"
             placeholder="English"
             label="English"
-            onInput={handleBackInput}
+            onInput={handleEnglishInput}
           />
-          <khk-textfield
-            name="sample"
-            lang="ja"
-            placeholder="Example of usage (Japanese)"
-            label="Example of usage (Japanese)"
-          />
+
+          {message && (
+            <p
+              role={message.kind === "error" ? "alert" : "status"}
+              className={`text-sm ${
+                message.kind === "error" ? "text-red-400" : "text-green-400"
+              }`}
+            >
+              {message.text}
+            </p>
+          )}
 
           <khk-button
             class="mt-2"
             full
             type="submit"
-            disabled={isButtonDisabled}
+            disabled={!canSave || saving ? true : undefined}
+            is-loading={saving ? true : undefined}
           >
             SAVE
           </khk-button>

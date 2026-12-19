@@ -13,6 +13,9 @@
 /.next/
 /out/
 
+# copied from Ankihon Kohaku by next.config.mjs
+/public/build/
+
 # misc
 .DS_Store
 *.pem

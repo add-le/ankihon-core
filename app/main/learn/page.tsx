@@ -1,175 +1,312 @@
 "use client";
 
-import { answerAnkihonCard } from "@/app/lib/anki";
-import { Share } from "@/app/share";
-import { useStore } from "@/app/store";
+import { answerCard } from "@/app/lib/anki";
+import { errorMessage } from "@/app/lib/errors";
+import { getJapaneseVoice, speak } from "@/app/lib/speech";
+import { loadCards, Store, type Card } from "@/app/store";
 import Flashcard from "@/app/ui/flashcard";
-import { Plus, Volume2 } from "lucide-react";
-import Image from "next/image";
+import { Plus, Settings, Volume2 } from "lucide-react";
 import Link from "next/link";
 import { capitalize } from "radash";
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+type Grade = "again" | "good";
+
+// A drag longer than this grades the card; a shorter move is a tap.
+const swipeDistance = 100;
+const tapDistance = 8;
 
 export default function Learn() {
-  const [useCardsStore, setCardsStore] = useStore();
+  const cards = Store((state) => state.cards);
+  const [flippedId, setFlippedId] = useState<number | null>(null);
+  const [dragX, setDragX] = useState(0);
+  const [error, setError] = useState<string>();
+  // undefined while loading, null when the device has no Japanese voice
+  const [voice, setVoice] = useState<SpeechSynthesisVoice | null>();
+  const answering = useRef(new Set<number>());
+  const drag = useRef<{
+    pointerId: number;
+    startX: number;
+    dragging: boolean;
+    /** Started on a button of the card: a tap is the button's click. */
+    onButton: boolean;
+  } | null>(null);
 
-  async function handleReadKanji(kanji: string): Promise<void> {
-    const utterThis = new SpeechSynthesisUtterance(kanji);
-    utterThis.voice = Share.japVoices[0];
-    window.speechSynthesis.speak(utterThis);
-  }
+  const card = cards?.[0];
+  const flipped = card !== undefined && flippedId === card.id;
 
-  const [showAnswer, setShowAnswer] = useState(false);
-  const [touchEnd, setTouchEnd] = useState(0);
-  const [touchStart, setTouchStart] = useState(0);
-  const [transitionDuration, setTransitionDuration] = useState("0.6s");
+  useEffect(() => {
+    void loadCards();
+  }, []);
 
-  const cardRef = useRef(null);
+  useEffect(() => {
+    let mounted = true;
+    void getJapaneseVoice().then((found) => mounted && setVoice(found));
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
-  function handleTouchStart(e: React.TouchEvent<HTMLDivElement>): void {
-    setTouchStart(e.targetTouches[0].clientX);
-  }
+  const read = useCallback(
+    (text: string) => {
+      if (voice) speak(text, voice);
+    },
+    [voice]
+  );
 
-  function handleTouchMove(e: React.TouchEvent<HTMLDivElement>): void {
-    setTouchEnd(e.targetTouches[0].clientX);
-  }
+  const flip = useCallback(() => {
+    if (!card || flipped) return;
+    setFlippedId(card.id);
+    read(card.kanji);
+  }, [card, flipped, read]);
 
-  function handleTouchEnd(cardId: number): void {
-    if (!touchStart || !touchEnd || !showAnswer) return;
-    const swipeDistance = touchStart - touchEnd;
+  const answer = useCallback(async (target: Card, grade: Grade) => {
+    // A second swipe, click or key for the same card is ignored.
+    if (answering.current.has(target.id)) return;
+    answering.current.add(target.id);
+    setError(undefined);
+    Store.setState((state) => ({
+      cards: state.cards?.filter((c) => c.id !== target.id) ?? null,
+    }));
 
-    // If swipe distance is large enough, it's considered a swipe
-    if (swipeDistance > 100) {
-      handleSwipe("left", cardId);
-      setTransitionDuration("0s");
-      setShowAnswer(false);
-    } else if (swipeDistance < -100) {
-      handleSwipe("right", cardId);
-      setTransitionDuration("0s");
-      setShowAnswer(false);
+    try {
+      await answerCard(target.id, grade);
+    } catch (e) {
+      // Put the card back on top so it can be answered again.
+      Store.setState((state) => ({
+        cards: [target, ...(state.cards ?? []).filter((c) => c.id !== target.id)],
+      }));
+      setError(`Anki did not save your answer for ${target.kanji}: ${errorMessage(e)}`);
+    } finally {
+      answering.current.delete(target.id);
+    }
+  }, []);
+
+  const grade = useCallback(
+    (value: Grade) => {
+      if (card && flipped) void answer(card, value);
+    },
+    [card, flipped, answer]
+  );
+
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent): void {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
+      const target = event.composedPath()[0];
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) {
+        return;
+      }
+
+      if (event.key === " ") flip();
+      else if (event.key === "1" || event.key === "ArrowLeft") grade("again");
+      else if (event.key === "2" || event.key === "ArrowRight") grade("good");
+      else return;
+      // Stop Space from also pressing a focused button.
+      event.preventDefault();
     }
 
-    // Reset touch start and end
-    setTouchStart(0);
-    setTouchEnd(0);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [flip, grade]);
+
+  function handlePointerDown(event: React.PointerEvent<HTMLDivElement>): void {
+    if (!event.isPrimary || event.button !== 0) return;
+    drag.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      dragging: false,
+      onButton: Boolean(
+        (event.target as Element).closest("khk-button, button, a")
+      ),
+    };
   }
 
-  async function handleSwipe(
-    direction: "left" | "right",
-    cardId: number
-  ): Promise<void> {
-    if (["left", "right"].includes(direction)) {
-      // Card is not known
-      if (direction === "left") {
-        await answerAnkihonCard(cardId, "again");
-      }
-      // Card is known
-      if (direction === "right") {
-        await answerAnkihonCard(cardId, "good");
-      }
-      // Remove the card from the deck
-      setCardsStore(useCardsStore.slice(0, -1));
+  function handlePointerMove(event: React.PointerEvent<HTMLDivElement>): void {
+    const current = drag.current;
+    if (!current || current.pointerId !== event.pointerId || !flipped) return;
+    const distance = event.clientX - current.startX;
+    if (!current.dragging && Math.abs(distance) > tapDistance) {
+      current.dragging = true;
+      event.currentTarget.setPointerCapture(event.pointerId);
+    }
+    if (current.dragging) setDragX(distance);
+  }
+
+  function handlePointerUp(event: React.PointerEvent<HTMLDivElement>): void {
+    const current = drag.current;
+    drag.current = null;
+    if (!current || current.pointerId !== event.pointerId) return;
+    const distance = event.clientX - current.startX;
+    setDragX(0);
+
+    if (!current.dragging) {
+      if (!current.onButton && Math.abs(distance) <= tapDistance) flip();
+    } else if (distance <= -swipeDistance) {
+      grade("again");
+    } else if (distance >= swipeDistance) {
+      grade("good");
     }
   }
 
-  function handleClick(): void {
-    setTransitionDuration("0.6s");
-    if (!showAnswer)
-      handleReadKanji(useCardsStore[useCardsStore.length - 1].kanji);
-    setShowAnswer(true);
+  function handlePointerCancel(): void {
+    drag.current = null;
+    setDragX(0);
   }
+
+  // The top card and the one under it; the top card is drawn last.
+  const stack = (cards ?? []).slice(0, 2).reverse();
 
   return (
-    <div className="h-dvh w-dvw">
-      <div className="flex justify-center h-full items-center relative">
-        {useCardsStore.map((card, index) => (
-          <div
-            className={`absolute w-72 max-w-[85dvw] h-[75%] bg-cover bg-center rounded-3xl shadow-2xl flex justify-center items-end text-zinc-50 text-2xl transition-transform ease-in-out duration-300 card ${
-              index === useCardsStore.length - 1
-                ? "z-50"
-                : "scale-75 opacity-70"
-            }`}
-            key={card.translation}
-            onTouchStart={handleTouchStart}
-            onTouchMove={handleTouchMove}
-            onTouchEnd={() => handleTouchEnd(card.id)}
-            ref={index === useCardsStore.length - 1 ? cardRef : null}
-          >
-            <div
-              className="h-full w-full perspective-1000"
-              onClick={handleClick}
+    <div className="flex h-dvh w-dvw flex-col items-center">
+      <div className="flex w-full justify-end p-4">
+        <div className="h-11 w-11">
+          <Link href="/settings" aria-label="Settings">
+            <khk-button
+              variant="quiet"
+              full
+              shape="circular"
+              class="flex h-full w-full"
             >
-              <div
-                className={`transform-style-3d h-full w-full relative shadow-md text-center ${
-                  showAnswer ? "transform rotate-y-180" : ""
-                }`}
-                style={{ transition: `transform ${transitionDuration} ease` }}
-              >
-                <div className="h-full w-full absolute backface-hidden">
-                  <Flashcard className="h-full w-full flex flex-col items-center justify-center">
-                    {card.image && (
-                      <Image
-                        width={100}
-                        height={100}
-                        alt="icon representing the card"
-                        src={card.image}
-                      />
-                    )}
-                    <p className="font-bold text-4xl text-zinc-50">
-                      {capitalize(card.translation)}
-                    </p>
-                  </Flashcard>
-                </div>
-                <div className="h-full w-full absolute backface-hidden transform rotate-y-180">
-                  <Flashcard className="h-full w-full flex flex-col items-center justify-center">
-                    {card.image && (
-                      <Image
-                        width={100}
-                        height={100}
-                        alt="icon representing the card"
-                        src={card.image}
-                      />
-                    )}
-                    <p className="font-medium p-3 text-zinc-300">
-                      {capitalize(card.translation)}
-                    </p>
-                    <div className="flex items-center relative -left-[22px]">
-                      <khk-button
-                        variant="quiet"
-                        suppressHydrationWarning
-                        full
-                        class="h-full"
-                        onClick={() => handleReadKanji(card.kanji)}
-                      >
-                        <Volume2 size={18} />
-                      </khk-button>
+              <Settings size={20} />
+            </khk-button>
+          </Link>
+        </div>
+      </div>
 
-                      <p lang="ja" className="font-bold text-4xl text-zinc-50">
-                        {card.kanji}
-                      </p>
-                    </div>
-                    <p
-                      lang="ja-Kana"
-                      className="font-bold p-1 text-sm text-zinc-400"
-                    >
-                      {card.kana}
-                    </p>
-                  </Flashcard>
-                </div>
-              </div>
-            </div>
-          </div>
-        ))}
-        {!useCardsStore.length && (
+      <div className="relative flex w-full min-h-0 flex-1 items-center justify-center">
+        {cards === null && <p className="text-zinc-400">Loading cards…</p>}
+        {cards?.length === 0 && (
           <p className="m-8 font-medium">
             🎉 Congratulations! You have finished this deck for now.
           </p>
         )}
+        {stack.map((item) => {
+          const isTop = item.id === card?.id;
+          const isFlipped = isTop && flipped;
+          return (
+            <div
+              key={item.id}
+              className={`absolute h-full max-h-[34rem] w-72 max-w-[85dvw] touch-none select-none rounded-3xl text-2xl text-zinc-50 shadow-2xl transition-transform duration-300 ease-in-out ${
+                isTop ? "z-50 cursor-pointer" : "scale-75 opacity-70"
+              }`}
+              style={
+                isTop && dragX
+                  ? {
+                      transform: `translateX(${dragX}px) rotate(${dragX / 20}deg)`,
+                      transition: "none",
+                    }
+                  : undefined
+              }
+              onPointerDown={isTop ? handlePointerDown : undefined}
+              onPointerMove={isTop ? handlePointerMove : undefined}
+              onPointerUp={isTop ? handlePointerUp : undefined}
+              onPointerCancel={isTop ? handlePointerCancel : undefined}
+            >
+              <div className="h-full w-full perspective-1000">
+                <div
+                  className={`transform-style-3d relative h-full w-full text-center shadow-md ${
+                    isFlipped ? "transform rotate-y-180" : ""
+                  }`}
+                  style={{ transition: "transform 0.6s ease" }}
+                >
+                  <div className="absolute h-full w-full backface-hidden">
+                    <Flashcard className="flex h-full w-full flex-col items-center justify-center">
+                      <p className="text-4xl font-bold text-zinc-50">
+                        {capitalize(item.translation)}
+                      </p>
+                    </Flashcard>
+                  </div>
+                  <div className="absolute h-full w-full backface-hidden transform rotate-y-180">
+                    <Flashcard className="flex h-full w-full flex-col items-center justify-center">
+                      <p className="p-3 font-medium text-zinc-300">
+                        {capitalize(item.translation)}
+                      </p>
+                      <div className="flex items-center gap-1">
+                        {voice && (
+                          <khk-button
+                            variant="quiet"
+                            full
+                            class="h-full"
+                            aria-label="Read aloud"
+                            onClick={() => read(item.kanji)}
+                          >
+                            <Volume2 size={18} />
+                          </khk-button>
+                        )}
+                        <p lang="ja" className="text-4xl font-bold text-zinc-50">
+                          {item.kanji}
+                        </p>
+                      </div>
+                      <p
+                        lang="ja"
+                        className="p-1 text-sm font-bold text-zinc-400"
+                      >
+                        {item.kana}
+                      </p>
+                    </Flashcard>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })}
       </div>
 
-      <div className="absolute right-0 bottom-0 m-4">
+      <div className="flex w-72 max-w-[85dvw] flex-col items-center gap-2 py-4">
+        {error && (
+          <p role="alert" className="text-center text-sm text-red-400">
+            {error}
+          </p>
+        )}
+        {card && (
+          <div className="flex h-10 w-full gap-3">
+            {flipped ? (
+              <>
+                <khk-button
+                  key="again"
+                  class="flex-1"
+                  full
+                  variant="danger"
+                  onClick={() => grade("again")}
+                >
+                  Again
+                </khk-button>
+                <khk-button
+                  key="good"
+                  class="flex-1"
+                  full
+                  variant="success"
+                  onClick={() => grade("good")}
+                >
+                  Good
+                </khk-button>
+              </>
+            ) : (
+              <khk-button key="show" class="flex-1" full onClick={flip}>
+                Show answer
+              </khk-button>
+            )}
+          </div>
+        )}
+        {card && (
+          <p className="hidden text-center text-xs text-zinc-500 sm:block">
+            Space: show answer · 1 or ←: Again · 2 or →: Good
+          </p>
+        )}
+        {voice === null && (
+          <p className="text-center text-xs text-zinc-500">
+            No Japanese voice on this device: words are not read aloud.
+          </p>
+        )}
+      </div>
+
+      <div className="absolute bottom-0 right-0 m-4">
         <div className="h-11 w-11">
-          <Link href="/main/card">
+          <Link href="/main/card" aria-label="Add a card">
             <khk-button
               variant="outline"
               full
@@ -181,7 +318,7 @@ export default function Learn() {
           </Link>
         </div>
       </div>
-      <div className="absolute bottom-0 m-2 left-0 right-0 w-fit ml-auto mr-auto">
+      <div className="mb-2 w-fit">
         <p className="text-xs text-zinc-600">
           Icons designed by{" "}
           <a

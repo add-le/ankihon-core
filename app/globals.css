@@ -4,16 +4,11 @@
 
 @import url("../public/build/kohaku.css");
 
+/* Ankihon Kohaku's components are dark only, so the app is too. */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  color-scheme: dark;
+  --background: #0a0a0a;
+  --foreground: #ededed;
 }
 
 body {
