@@ -1,8 +1,6 @@
+import { basePath } from "./base-path.mjs";
 import "./globals.css";
-import Init from "./init";
-const {
-  default: { basePath },
-} = await import("../next.config.mjs");
+import Kohaku from "./kohaku";
 
 export default function RootLayout({
   children,
@@ -11,7 +9,6 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <Init />
       <head>
         <base href={`${basePath}/`} />
         <link
@@ -20,7 +17,10 @@ export default function RootLayout({
           crossOrigin="use-credentials"
         />
       </head>
-      <body>{children}</body>
+      <body>
+        <Kohaku />
+        {children}
+      </body>
     </html>
   );
 }

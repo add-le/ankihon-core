@@ -1,28 +1,22 @@
-import { Service } from "./service";
+import { loadSettings } from "../lib/settings";
 
-type Actions =
+type Action =
   | "addNote"
   | "answerCards"
-  | "cardReviews"
   | "cardsInfo"
   | "createDeck"
   | "createModel"
-  | "deckNames"
   | "deckNamesAndIds"
   | "findCards"
-  | "findNotes"
-  | "getReviewsOfCards"
-  | "modelNames"
+  | "modelFieldNames"
   | "modelNamesAndIds"
-  | "notesInfo";
+  | "requestPermission";
+
 type AnkiResponse<T> = { result: T; error: string | null };
 
-type DeckNamesResponse = string[];
-type DeckNamesAndIdsResponse = Record<string, number>;
-type CreateDeckResponse = number;
-
-type ModelNamesResponse = string[];
-type ModelNamesAndIdsResponse = Record<string, number>;
+export type PermissionResponse =
+  | { permission: "granted"; requireApikey: boolean; version: number }
+  | { permission: "denied" };
 
 type CreateModelParams = {
   modelName: string;
@@ -35,47 +29,9 @@ type CreateModelParams = {
     Back: string;
   }[];
 };
-type CreateModelResponse = {
-  sortf: number;
-  did: number;
-  latexPre: string;
-  latexPost: string;
-  mod: number;
-  usn: number;
-  vers: unknown[];
-  type: number;
-  css: string;
-  name: string;
-  flds: {
-    name: string;
-    ord: number;
-    sicky: boolean;
-    rtl: boolean;
-    font: string;
-    size: number;
-    media: unknown[];
-  }[];
-  tmpls: {
-    name: string;
-    ord: number;
-    qfmt: string;
-    afmt: string;
-    did: number;
-    bqfmt: string;
-    bafmt: string;
-  }[];
-  tags: string[];
-  id: number;
-  req: unknown[];
-};
+type CreateModelResponse = { id: number; name: string };
 
-type Media = {
-  url: string;
-  filename: string;
-  skipHash: string;
-  fields: string[];
-};
-type CreateNoteParams = {
+type AddNoteParams = {
   deckName: string;
   modelName: string;
   fields: Record<string, string>;
@@ -87,271 +43,121 @@ type CreateNoteParams = {
       checkChildren: boolean;
       checkAllModels: boolean;
     };
-    tags: string[];
-    audio: Media[];
-    video: Media[];
-    picture: Media[];
   };
-};
-
-type CardReviewsParams = {
-  deck: string;
-  startID: number;
-};
-
-type CardReviewsResponse = [
-  number,
-  number,
-  number,
-  number,
-  number,
-  number,
-  number,
-  number,
-  number
-][];
-
-type GetReviewsOfCardsParams = string[];
-type GetReviewsOfCardsResponse = Record<
-  string,
-  {
-    id: string;
-    usn: number;
-    ease: number;
-    ivl: number;
-    lastIvl: number;
-    factor: number;
-    time: number;
-    type: number;
-  }[]
->;
-
-type CardsInfoParams = number[];
-export type CardsInfoResponse<Fields extends string> = Record<
-  string,
-  {
-    answer: string;
-    question: string;
-    deckName: string;
-    modelName: string;
-    fieldOrder: number;
-    fields: Record<
-      Fields,
-      {
-        value: string;
-        order: number;
-      }
-    >;
-    css: string;
-    cardId: number;
-    interval: number;
-    note: number;
-    ord: number;
-    type: number;
-    queue: number;
-    due: number;
-    reps: number;
-    lapses: number;
-    left: number;
-    mod: number;
-  }
->;
-
-type FindNotesParams = string;
-type FindNotesResponse = number[];
-
-type NotesInfoParams = number[];
-type NotesInfoResponse<Fields extends string> = {
-  noteId: number;
-  profile: string;
-  modelName: string;
   tags: string[];
-  fields: Record<
-    Fields,
-    {
-      value: string;
-      order: number;
-    }
-  >;
-  mod: number;
-  cards: number[];
-}[];
+};
+
+export type CardInfo<Fields extends string> = {
+  cardId: number;
+  deckName: string;
+  modelName: string;
+  fields: Partial<Record<Fields, { value: string; order: number }>>;
+  note: number;
+  /** 0 new, 1 learning, 2 review, 3 learning (next day), negative: suspended or buried */
+  queue: number;
+  /** New: position. Review: day number. Learning: Unix time in seconds. */
+  due: number;
+};
 
 type AnswerCardsParams = {
   cardId: number;
   ease: 1 | 2 | 3 | 4;
 }[];
-type AnswerCardsResponse = boolean[];
 
-type FindCardsParams = string;
-type FindCardsResponse = number[];
-
-export class AnkiConnectService extends Service {
-  public constructor() {
-    super();
-  }
-
+export class AnkiConnectService {
   private async invoke<T = unknown>(
-    action: Actions,
-    params?: Record<string, unknown>,
-    key?: string,
-    version: number = 6
+    action: Action,
+    params?: Record<string, unknown>
   ): Promise<T> {
-    const { result, error } = await this.fetch<AnkiResponse<T>>(
-      "http://localhost:8765",
-      {
-        headers: {
-          "Content-Type": "application/json",
-        },
-        method: "POST",
-        body: JSON.stringify({ action, params, key, version }),
-      }
-    );
+    // Read at each call, so a change in Settings applies at once.
+    const { ankiConnectUrl, apiKey } = loadSettings();
 
+    let response: Response;
+    try {
+      response = await fetch(ankiConnectUrl, {
+        headers: { "Content-Type": "application/json" },
+        method: "POST",
+        body: JSON.stringify({
+          action,
+          version: 6,
+          params,
+          ...(apiKey ? { key: apiKey } : {}),
+        }),
+      });
+    } catch (error) {
+      throw new Error(`Could not reach AnkiConnect at ${ankiConnectUrl}.`, {
+        cause: error,
+      });
+    }
+
+    if (response.status === 403) {
+      throw new Error(
+        `AnkiConnect refused requests from ${window.location.origin}.`
+      );
+    }
+    if (!response.ok) {
+      throw new Error(`AnkiConnect answered HTTP ${response.status}.`);
+    }
+
+    const { result, error } = (await response.json()) as AnkiResponse<T>;
     if (error) {
-      throw new Error(error);
+      throw new Error(`AnkiConnect: ${error}`);
     }
 
     return result;
   }
 
-  /**
-   * Get the names of all decks in the Anki collection.
-   * @returns {Promise<DeckNamesResponse>} A list of deck names.
-   */
-  public async deckNames(): Promise<DeckNamesResponse> {
-    return this.invoke<DeckNamesResponse>("deckNames");
+  /** Asks Anki to trust this origin (Anki may show a dialog). */
+  public async requestPermission(): Promise<PermissionResponse> {
+    return this.invoke<PermissionResponse>("requestPermission");
   }
 
-  /**
-   * Get the names and IDs of all decks in the Anki collection.
-   * @returns {Promise<DeckNamesAndIdsResponse>} A map of deck names to deck IDs.
-   */
-  public async deckNamesAndIds(): Promise<DeckNamesAndIdsResponse> {
-    return this.invoke<DeckNamesAndIdsResponse>("deckNamesAndIds");
+  /** Names and IDs of all decks. */
+  public async deckNamesAndIds(): Promise<Record<string, number>> {
+    return this.invoke<Record<string, number>>("deckNamesAndIds");
   }
 
-  /**
-   * Create a new deck in the Anki collection.
-   * @param {string} deck The name of the new deck.
-   * @returns {Promise<CreateDeckResponse>} The ID of the new deck.
-   */
-  public async createDeck(deck: string): Promise<CreateDeckResponse> {
-    return this.invoke<CreateDeckResponse>("createDeck", { deck });
+  /** Creates a deck and returns its ID. */
+  public async createDeck(deck: string): Promise<number> {
+    return this.invoke<number>("createDeck", { deck });
   }
 
-  /**
-   * Get the names of all models in the Anki collection.
-   * @returns {Promise<ModelNamesResponse>} A list of model names.
-   */
-  public async modelNames(): Promise<ModelNamesResponse> {
-    return this.invoke<ModelNamesResponse>("modelNames");
+  /** Names and IDs of all note types. */
+  public async modelNamesAndIds(): Promise<Record<string, number>> {
+    return this.invoke<Record<string, number>>("modelNamesAndIds");
   }
 
-  /**
-   * Get the names and IDs of all models in the Anki collection.
-   * @returns {Promise<ModelNamesAndIdsResponse>} A map of model names to model IDs.
-   */
-  public async modelNamesAndIds(): Promise<ModelNamesAndIdsResponse> {
-    return this.invoke<ModelNamesAndIdsResponse>("modelNamesAndIds");
+  /** Field names of a note type, in order. */
+  public async modelFieldNames(modelName: string): Promise<string[]> {
+    return this.invoke<string[]>("modelFieldNames", { modelName });
   }
 
-  /**
-   * Create a new model in the Anki collection.
-   * @param {CreateModelParams} params The parameters for the new model.
-   * @returns {Promise<CreateModelResponse>} The details of the new model.
-   */
+  /** Creates a note type. */
   public async createModel(
     params: CreateModelParams
   ): Promise<CreateModelResponse> {
     return this.invoke<CreateModelResponse>("createModel", params);
   }
 
-  /**
-   * Add a new note to the Anki collection.
-   * @param {CreateNoteParams} params The parameters for the new note.
-   * @returns {Promise<number>} The ID of the new note.
-   */
-  public async addNote(params: CreateNoteParams): Promise<number> {
-    return this.invoke<number>("addNote", { note: params });
+  /** Adds a note and returns its ID. */
+  public async addNote(note: AddNoteParams): Promise<number> {
+    return this.invoke<number>("addNote", { note });
   }
 
-  /**
-   * Get the reviews for a deck in the Anki collection.
-   * @param {CardReviewsParams} params The parameters for the card reviews.
-   * @returns {Promise<CardReviewsResponse>} A list of card reviews.
-   */
-  public async cardReviews(
-    params: CardReviewsParams
-  ): Promise<CardReviewsResponse> {
-    return this.invoke<CardReviewsResponse>("cardReviews", params);
+  /** Card IDs matching an Anki search query. */
+  public async findCards(query: string): Promise<number[]> {
+    return this.invoke<number[]>("findCards", { query });
   }
 
-  /**
-   * Get the reviews for a list of cards in the Anki collection.
-   * @param {GetReviewsOfCardsParams} params The list of card IDs.
-   * @returns {Promise<GetReviewsOfCardsResponse>} A map of card IDs to card reviews.
-   */
-  public async getReviewsOfCards(
-    params: GetReviewsOfCardsParams
-  ): Promise<GetReviewsOfCardsResponse> {
-    return this.invoke<GetReviewsOfCardsResponse>("getReviewsOfCards", {
-      cards: params,
-    });
-  }
-
-  /**
-   * Get information about a list of cards in the Anki collection.
-   * @param {CardsInfoParams} params The list of card IDs.
-   * @returns {Promise<CardsInfoResponse<Fields>>} A map of card IDs to card information.
-   */
+  /** Information about cards; a missing card comes back as `{}`. */
   public async cardsInfo<Fields extends string>(
-    params: CardsInfoParams
-  ): Promise<CardsInfoResponse<Fields>> {
-    return this.invoke<CardsInfoResponse<Fields>>("cardsInfo", {
-      cards: params,
-    });
+    cards: number[]
+  ): Promise<Partial<CardInfo<Fields>>[]> {
+    return this.invoke<Partial<CardInfo<Fields>>[]>("cardsInfo", { cards });
   }
 
-  /**
-   * Find notes in the Anki collection that match a query.
-   * @param {FindNotesParams} query The query to match.
-   * @returns {Promise<FindNotesResponse>} A list of note IDs.
-   */
-  public async findNotes(query: FindNotesParams): Promise<FindNotesResponse> {
-    return this.invoke<FindNotesResponse>("findNotes", { query });
-  }
-
-  /**
-   * Get information about a list of notes in the Anki collection.
-   * @param {NotesInfoParams} params The list of note IDs.
-   * @returns {Promise<NotesInfoResponse<Fields>>} A list of note information.
-   */
-  public async notesInfo<Fields extends string>(
-    params: NotesInfoParams
-  ): Promise<NotesInfoResponse<Fields>> {
-    return this.invoke<NotesInfoResponse<Fields>>("notesInfo", {
-      notes: params,
-    });
-  }
-
-  /**
-   * Answer a list of cards in the Anki collection.
-   * @param {AnswerCardsParams} params The list of card answers.
-   * @returns {Promise<AnswerCardsResponse>} A list of boolean values indicating success.
-   */
-  public async answerCards(
-    params: AnswerCardsParams
-  ): Promise<AnswerCardsResponse> {
-    return this.invoke<AnswerCardsResponse>("answerCards", { answers: params });
-  }
-
-  /**
-   * Find cards in the Anki collection that match a query.
-   * @param {FindCardsParams} query The query to match.
-   * @returns {Promise<FindCardsResponse>} A list of card IDs.
-   */
-  public async findCards(query: FindCardsParams): Promise<FindCardsResponse> {
-    return this.invoke<FindCardsResponse>("findCards", { query });
+  /** Answers cards; one boolean per answer, false when the card is missing. */
+  public async answerCards(answers: AnswerCardsParams): Promise<boolean[]> {
+    return this.invoke<boolean[]>("answerCards", { answers });
   }
 }
